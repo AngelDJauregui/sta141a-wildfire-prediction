@@ -1,0 +1,234 @@
+---
+title: 'STA 141A:  Predicting Wildfire Incidence in the United States'
+author: "Angel Jauregui"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+### 0. Abstract
+This project develops predictive models to estimate whether a notable wildfire occurs in a given U.S. state during a given month. The wildfire dataset was aggregated into state-by-month observations, and notable fires were defined as events with burned area of at least 300 acres. Exploratory data analysis revealed clear seasonal and geographic patterns, with wildfire activity peaking in summer months and occurring more frequently in western states. Two classification models were fit: a logistic regression baseline and a random forest model. Model performance was evaluated using time-based validation to avoid temporal data leakage. The logistic regression model achieved an AUC of approximately 0.81, while the random forest model achieved an AUC of about 0.77. These results suggest that seasonal and geographic information provide useful signals for predicting wildfire occurrence.
+
+### 1. Data Preprocessing
+
+The raw wildfire dataset contains records of individual wildfire events, including information such as discovery date, location, and final burned area. Because the goal of this project is to predict whether at least one notable wildfire occurs in a given spatial unit during a given month, the raw fire-level data must be transformed into a space-time dataset for modeling.
+
+In this analysis, a notable wildfire is defined as a fire with final burned area greater than or equal to 300 acres. This cutoff follows the recommendation in the project description and focuses the analysis on fires that are more operationally meaningful.
+
+The temporal unit used in this project is month, and the spatial unit used is state. For each state-month combination, I define a binary outcome variable equal to 1 if at least one notable wildfire occurred in that state during that month, and 0 otherwise. Predictor variables are then constructed to match this same unit of analysis.
+
+Missing values in key variables were removed during pre-processing. The final result is a dataset where each row represents one state-month observation, along with a binary wildfire outcome and predictors used for modeling.
+
+```{r preprocessing}
+library(tidyverse)
+library(lubridate)
+library(knitr)
+
+wildfires <- read_csv("wildfires_sample_100k.csv")
+
+# create calendar date from year + day-of-year (your midquarter method)
+wildfires <- wildfires %>%
+  mutate(FIRE_DATE = make_date(FIRE_YEAR, 1, 1) + days(DISCOVERY_DOY - 1))
+
+# keep notable fires and build monthly time variable
+wildfires2 <- wildfires %>%
+  mutate(
+    ym = floor_date(FIRE_DATE, unit = "month"),
+    FIRE_SIZE = as.numeric(FIRE_SIZE),
+    STATE = as.character(STATE)
+  ) %>%
+  drop_na(FIRE_DATE, FIRE_SIZE, STATE) %>%
+  filter(FIRE_SIZE >= 300)
+
+# create all state-month combinations
+all_state_months <- expand_grid(
+  STATE = sort(unique(wildfires2$STATE)),
+  ym = seq(min(wildfires2$ym), max(wildfires2$ym), by = "month")
+)
+
+# count notable fires in each state-month
+fire_months <- wildfires2 %>%
+  count(STATE, ym, name = "n_fires") %>%
+  mutate(wildfire_occurred = 1)
+
+# final modeling dataset
+model_data <- all_state_months %>%
+  left_join(fire_months, by = c("STATE", "ym")) %>%
+  mutate(
+    wildfire_occurred = if_else(is.na(wildfire_occurred), 0, wildfire_occurred),
+    n_fires = if_else(is.na(n_fires), 0L, n_fires),
+    year = year(ym),
+    month = month(ym)
+  )
+
+# summary table required in report
+summary_table <- tibble(
+  Metric = c(
+    "Number of observations",
+    "Number of states",
+    "Start month",
+    "End month",
+    "Positive state-months",
+    "Proportion positive"
+  ),
+  Value = c(
+    nrow(model_data),
+    n_distinct(model_data$STATE),
+    as.character(min(model_data$ym)),
+    as.character(max(model_data$ym)),
+    sum(model_data$wildfire_occurred),
+    round(mean(model_data$wildfire_occurred), 4)
+  )
+)
+
+kable(summary_table)
+```
+Table 1 summarizes the final modeling dataset used in this analysis. After filtering to notable fires and aggregating to the state-by-month level, the dataset contains 12,054 observations across 42 states from January 1992 through November 2015. Out of these observations, 910 state-months contained at least one notable wildfire, giving a positive rate of 7.55%. This indicates that wildfire occurrence is relatively rare in the final dataset, which is important to keep in mind when evaluating classification performance.
+
+### 2. Exploratory Data Analysis  
+
+
+```{r eda_month_pattern}
+model_data %>%
+  group_by(month) %>%
+  summarise(wildfire_rate = mean(wildfire_occurred)) %>%
+  ggplot(aes(month, wildfire_rate)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "Probability of Notable Wildfire by Month",
+    x = "Month",
+    y = "Probability of Wildfire"
+  )
+```
+Figure 1 shows the average probability that a notable wildfire occurs in a given state during each month of the year. The results show a clear seasonal pattern in wildfire occurrence. The probability of wildfire activity increases during the late spring and summer months, reaching its highest levels between June and August. August appears to have the highest wildfire probability, while winter months such as December and January show much lower probabilities. This seasonal pattern is consistent with the expectation that warmer and drier conditions during the summer months increase wildfire risk.
+
+```{r eda_state_pattern}
+model_data %>%
+  group_by(STATE) %>%
+  summarise(wildfire_rate = mean(wildfire_occurred)) %>%
+  arrange(desc(wildfire_rate)) %>%
+  ggplot(aes(x = reorder(STATE, wildfire_rate), y = wildfire_rate)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Average Wildfire Probability by State",
+    x = "State",
+    y = "Probability of Wildfire"
+  )
+```
+Figure 2 shows the average probability that a notable wildfire occurs in each state across the study period. The results show substantial geographic variation in wildfire activity. States in the western United States, such as California, Nevada, and Idaho, exhibit the highest wildfire probabilities, while many eastern states show much lower probabilities. This pattern is consistent with known differences in climate, vegetation, and wildfire risk across regions of the United States. The spatial variation observed here suggests that geographic location is likely to be an important predictor in wildfire prediction models.
+
+### 3. Modeling
+
+To predict whether a notable wildfire occurs in a given state during a given month, two classification models are fit. The first model is a logistic regression model, which serves as a baseline method for binary classification. Logistic regression models the probability that a wildfire occurs as a function of predictor variables and provides interpretable coefficients.
+
+The second model used in this analysis is a random forest model. Random forests are ensemble machine learning models that combine many decision trees to improve predictive accuracy. Compared to logistic regression, random forests can capture nonlinear relationships and interactions between predictors that may influence wildfire occurrence.
+
+Using both models allows for a comparison between a simple, interpretable baseline model and a more flexible machine learning approach.
+
+```{r logistic_model}
+logit_model <- glm(
+  wildfire_occurred ~ factor(month) + factor(STATE),
+  data = model_data,
+  family = binomial
+)
+
+summary(logit_model)
+```
+The logistic regression model estimates the probability that at least one notable wildfire occurs in a given state during a given month. The model includes month and state as predictors in order to capture seasonal and geographic differences in wildfire risk. The estimated coefficients for several summer months are positive and statistically significant, indicating that wildfire occurrence is more likely during these months compared to the reference month. Similarly, the coefficients associated with states vary substantially, reflecting differences in wildfire activity across regions. Overall, the results from the logistic regression model are consistent with the seasonal and geographic patterns observed in the exploratory data analysis.
+
+```{r random_forest}
+library(randomForest)
+
+# convert predictors to factors first
+model_data_rf <- model_data %>%
+  mutate(
+    wildfire_occurred = as.factor(wildfire_occurred),
+    month = as.factor(month),
+    STATE = as.factor(STATE)
+  )
+
+rf_model <- randomForest(
+  wildfire_occurred ~ month + STATE,
+  data = model_data_rf,
+  ntree = 500
+)
+
+rf_model
+```
+The random forest model was fit using month and state as predictors, the same variables used in the logistic regression model. The model was trained with 500 trees. The out-of-bag (OOB) error rate for the random forest model was approximately 6.94%. Because random forests evaluate prediction accuracy using observations not included in each tree's bootstrap sample, the OOB error provides an internal estimate of model performance.
+
+### 4. Model Fitting and Validation
+
+To evaluate how well the models generalize over time, a time-based validation approach was used. This is important because wildfire data are temporally ordered, so using future observations to predict earlier periods would create data leakage. To avoid this, the models were trained on earlier years and evaluated on later years.
+
+In this analysis, observations before 2010 were used as the training set, while observations from 2010 onward were used as the test set. This allows model performance to be assessed in a way that better reflects real prediction settings.
+
+```{r time_validation}
+library(pROC)
+
+train_data <- model_data %>%
+  filter(year < 2010)
+
+test_data <- model_data %>%
+  filter(year >= 2010)
+
+# logistic regression on training data
+logit_train <- glm(
+  wildfire_occurred ~ factor(month) + factor(STATE),
+  data = train_data,
+  family = binomial
+)
+
+# predicted probabilities on test data
+test_probs <- predict(logit_train, newdata = test_data, type = "response")
+
+roc_test <- roc(test_data$wildfire_occurred, test_probs)
+auc_value <- auc(roc_test)
+
+auc_value
+```
+```{r roc_plot_Logistic_Regression}
+plot(roc_test,
+     main = "ROC Curve for Logistic Regression (Test Data)",
+     col = "blue",
+     lwd = 2)
+```
+The figure shows the ROC curve for the logistic regression model evaluated on the test dataset. The ROC curve illustrates the tradeoff between the true positive rate (sensitivity) and false positive rate across different classification thresholds. The curve lies well above the diagonal reference line, indicating that the model performs substantially better than random guessing. The logistic regression model achieved an AUC of approximately 0.81, which suggests good predictive ability for distinguishing between state-months with and without notable wildfire occurrence.
+
+```{r random_forest_auc}
+# Make sure predictors in test set match the training data structure
+test_data$month <- factor(test_data$month, levels = levels(model_data_rf$month))
+test_data$STATE <- factor(test_data$STATE, levels = levels(model_data_rf$STATE))
+
+# Predict probabilities from random forest
+rf_probs <- predict(rf_model, newdata = test_data, type = "prob")[,2]
+
+# Compute ROC and AUC
+roc_rf <- roc(test_data$wildfire_occurred, rf_probs)
+auc_rf <- auc(roc_rf)
+
+# Plot ROC curve
+plot(roc_rf, col = "darkgreen", main = "ROC Curve for Random Forest (Test Data)")
+
+# Print AUC
+auc_rf
+```
+The random forest model achieved an AUC of 0.772 while the logistic regression model achieved an AUC of approximately 0.81. Both models demonstrate predictive ability above random guessing (AUC = 0.5), indicating that the predictors capture meaningful information about wildfire occurrence. However, the logistic regression model slightly outperformed the random forest model in this case. This suggests that the relationship between the predictors and wildfire occurrence may be relatively simple and well captured by the logistic regression framework.
+
+### 5. Summary
+
+This project developed predictive models to estimate whether a notable wildfire occurs in a given state during a given month in the United States. The analysis first transformed the wildfire dataset into state-by-month observations and defined notable fires as events with burned area greater than or equal to 300 acres. Exploratory data analysis revealed clear seasonal and geographic patterns in wildfire occurrence. Wildfires were most likely to occur during summer months and were substantially more common in western states.
+
+Two classification models were used to predict wildfire occurrence: logistic regression and a random forest model. The logistic regression model captured seasonal and geographic differences using month and state predictors, while the random forest model provided a more flexible machine learning approach. The logistic regression model achieved an AUC of approximately 0.81 when evaluated using time-based validation, indicating good ability to distinguish between wildfire and non-wildfire state-months. The random forest model achieved an AUC of approximately 0.77, slightly lower than the logistic regression model (AUC ≈ 0.81), indicating that the simpler logistic regression model performed slightly better for this dataset.
+
+Despite these results, predicting wildfire occurrence remains challenging because wildfire events are relatively rare and are influenced by many environmental factors not included in the dataset. Variables such as temperature, precipitation, drought conditions, and vegetation characteristics may further improve predictive accuracy. Future work could incorporate additional environmental predictors or explore more advanced spatiotemporal modeling approaches.
+
+Overall, the results demonstrate that historical wildfire patterns across time and geography provide useful information for predicting wildfire occurrence, although incorporating additional environmental variables would likely improve predictive performance.
